@@ -41,9 +41,24 @@ std::vector<Point> clip(const std::vector<Point>& polygon,
 }
 
 double cell_fraction(double x, double y, double h1, double h2) {
+    const double x_min = x - h1 / 2;
+    const double x_max = x + h1 / 2;
+    const double y_min = y - h2 / 2;
+    const double y_max = y + h2 / 2;
+
+    constexpr double boundary_roundoff = 1e-14;
+    if (y_max < -boundary_roundoff || x_min > 3.0 + boundary_roundoff ||
+        x_min + 2.0 * y_min > 7.0 + boundary_roundoff ||
+        y_min > 3.0 * x_max + boundary_roundoff)
+        return 0.0;
+
+    if (y_min >= -boundary_roundoff && x_max <= 3.0 + boundary_roundoff &&
+        x_max + 2.0 * y_max <= 7.0 + boundary_roundoff &&
+        y_max <= 3.0 * x_min + boundary_roundoff)
+        return 1.0;
+
     std::vector<Point> polygon = {
-        {x - h1 / 2, y - h2 / 2}, {x + h1 / 2, y - h2 / 2},
-        {x + h1 / 2, y + h2 / 2}, {x - h1 / 2, y + h2 / 2}
+        {x_min, y_min}, {x_max, y_min}, {x_max, y_max}, {x_min, y_max}
     };
     polygon = clip(polygon, 0, -1, 0);  // y >= 0
     polygon = clip(polygon, 1, 0, 3);   // x <= 3
