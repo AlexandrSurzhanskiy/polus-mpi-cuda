@@ -1,14 +1,18 @@
 #include <mpi.h>
 #include <omp.h>
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <limits>
+#include <string>
 #include <vector>
 
 using Grid = std::vector<std::vector<double>>;
+using Clock = std::chrono::steady_clock;
 
 const double A1 = -1.0, B1 = 4.0;
 const double A2 = -1.0, B2 = 4.0;
@@ -113,9 +117,24 @@ std::vector<Point> clip(const std::vector<Point>& polygon,
 }
 
 double cell_fraction(double x, double y, double h1, double h2) {
+    const double x_min = x - h1 / 2;
+    const double x_max = x + h1 / 2;
+    const double y_min = y - h2 / 2;
+    const double y_max = y + h2 / 2;
+
+    constexpr double boundary_roundoff = 1e-14;
+    if (y_max < -boundary_roundoff || x_min > 3.0 + boundary_roundoff ||
+        x_min + 2.0 * y_min > 7.0 + boundary_roundoff ||
+        y_min > 3.0 * x_max + boundary_roundoff)
+        return 0.0;
+
+    if (y_min >= -boundary_roundoff && x_max <= 3.0 + boundary_roundoff &&
+        x_max + 2.0 * y_max <= 7.0 + boundary_roundoff &&
+        y_max <= 3.0 * x_min + boundary_roundoff)
+        return 1.0;
+
     std::vector<Point> polygon = {
-        {x - h1 / 2, y - h2 / 2}, {x + h1 / 2, y - h2 / 2},
-        {x + h1 / 2, y + h2 / 2}, {x - h1 / 2, y + h2 / 2}
+        {x_min, y_min}, {x_max, y_min}, {x_max, y_max}, {x_min, y_max}
     };
     polygon = clip(polygon, 0, -1, 0);
     polygon = clip(polygon, 1, 0, 3);
@@ -229,10 +248,12 @@ double norm(const Grid& a, const Domain& d, double h1, double h2) {
 }
 
 int solve_cg(Grid& w, const Grid& diag, const Grid& b,
-             const Domain& d, double h1, double h2, double delta) {
+             const Domain& d, double h1, double h2, double delta, int iteration_limit) {
     int nx = w.size() - 2;
     int ny = w[0].size() - 2;
-    int max_iter = (d.M - 1) * (d.N - 1);
+    const long long unknowns = 1LL * (d.M - 1) * (d.N - 1);
+    const int limit = iteration_limit > 0 ? iteration_limit : std::numeric_limits<int>::max();
+    const int max_iter = static_cast<int>(std::min<long long>(unknowns, limit));
 
     Grid r(nx + 2, std::vector<double>(ny + 2, 0.0));
     Grid z = r;
@@ -363,52 +384,70 @@ void save_solution(const Grid& w, const Domain& d, double h1, double h2) {
 }
 
 int main(int argc, char* argv[]) {
+    const int iteration_limit = argc >= 4 ? std::atoi(argv[3]) : 0;
+    if (argc < 3 || argc > 5 || (argc >= 4 && iteration_limit <= 0) ||
+        (argc == 5 && std::string(argv[4]) != "--no-save")) {
+        std::cerr << "Usage: " << argv[0] << " M N [max_iter [--no-save]]\n";
+        return 1;
+    }
+
+    const auto start = Clock::now();
     int thread_support;
     MPI_Init_thread(&argc, &argv, MPI_THREAD_FUNNELED, &thread_support);
     if (thread_support < MPI_THREAD_FUNNELED)
         MPI_Abort(MPI_COMM_WORLD, 1);
 
-    int M = std::atoi(argv[1]);
-    int N = std::atoi(argv[2]);
-    Domain domain = make_domain(M, N);
+    int rank, processes, iterations, threads;
+    double maximum[2] = {};
+    {
+        int M = std::atoi(argv[1]);
+        int N = std::atoi(argv[2]);
+        Domain domain = make_domain(M, N);
+        rank = domain.rank;
+        MPI_Comm_size(domain.comm, &processes);
 
-    const double h1 = (B1 - A1) / M;
-    const double h2 = (B2 - A2) / N;
-    const double h = std::max(h1, h2);
-    const double eps = h * h;
-    const double delta = 1e-6;
-    int nx = domain.ie - domain.ib + 1;
-    int ny = domain.je - domain.jb + 1;
+        const double h1 = (B1 - A1) / M;
+        const double h2 = (B2 - A2) / N;
+        const double h = std::max(h1, h2);
+        const double eps = h * h;
+        const double delta = 1e-6;
+        int nx = domain.ie - domain.ib + 1;
+        int ny = domain.je - domain.jb + 1;
 
-    Grid diag(nx + 2, std::vector<double>(ny + 2, 0.0));
-    Grid b = diag;
-    Grid w = diag;
-    build_system(diag, b, domain, h1, h2, eps);
+        Grid diag(nx + 2, std::vector<double>(ny + 2, 0.0));
+        Grid b = diag;
+        Grid w = diag;
+        const double build_start = MPI_Wtime();
+        build_system(diag, b, domain, h1, h2, eps);
+        const double build_seconds = MPI_Wtime() - build_start;
 
-    MPI_Barrier(domain.comm);
-    double start = MPI_Wtime();
-    int iterations = solve_cg(w, diag, b, domain, h1, h2, delta);
-    double local_seconds = MPI_Wtime() - start;
-    double seconds;
-    MPI_Reduce(&local_seconds, &seconds, 1, MPI_DOUBLE, MPI_MAX, 0, domain.comm);
+        MPI_Barrier(domain.comm);
+        const double solve_start = MPI_Wtime();
+        iterations = solve_cg(w, diag, b, domain, h1, h2, delta, iteration_limit);
+        double local[2] = {MPI_Wtime() - solve_start, build_seconds};
+        MPI_Reduce(local, maximum, 2, MPI_DOUBLE, MPI_MAX, 0, domain.comm);
 
-    if (domain.rank == 0) {
-        int P;
-        MPI_Comm_size(domain.comm, &P);
-        int threads;
+        if (rank == 0) {
 #pragma omp parallel
-        {
+            {
 #pragma omp single
-            threads = omp_get_num_threads();
+                threads = omp_get_num_threads();
+            }
         }
-        std::cout << "Processes: " << P << '\n';
+        if (argc != 5)
+            save_solution(w, domain, h1, h2);
+        MPI_Comm_free(&domain.comm);
+    }
+    MPI_Finalize();
+    const double total = std::chrono::duration<double>(Clock::now() - start).count();
+    if (rank == 0) {
+        std::cout << std::fixed << std::setprecision(9);
+        std::cout << "Processes: " << processes << '\n';
         std::cout << "Threads: " << threads << '\n';
         std::cout << "Iterations: " << iterations << '\n';
-        std::cout << "Time: " << seconds << " s\n";
+        std::cout << "Time: " << maximum[0] << " s\n";
+        std::cout << "Total time: " << total << " s\n";
+        std::cout << "Build system: " << maximum[1] << " s\n";
     }
-    save_solution(w, domain, h1, h2);
-
-    MPI_Comm_free(&domain.comm);
-    MPI_Finalize();
     return 0;
 }

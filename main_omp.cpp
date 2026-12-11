@@ -5,9 +5,13 @@
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <limits>
+#include <omp.h>
+#include <string>
 #include <vector>
 
 using Grid = std::vector<std::vector<double>>;
+using Clock = std::chrono::steady_clock;
 
 const double A1 = -1.0, B1 = 4.0;
 const double A2 = -1.0, B2 = 4.0;
@@ -41,9 +45,24 @@ std::vector<Point> clip(const std::vector<Point>& polygon,
 }
 
 double cell_fraction(double x, double y, double h1, double h2) {
+    const double x_min = x - h1 / 2;
+    const double x_max = x + h1 / 2;
+    const double y_min = y - h2 / 2;
+    const double y_max = y + h2 / 2;
+
+    constexpr double boundary_roundoff = 1e-14;
+    if (y_max < -boundary_roundoff || x_min > 3.0 + boundary_roundoff ||
+        x_min + 2.0 * y_min > 7.0 + boundary_roundoff ||
+        y_min > 3.0 * x_max + boundary_roundoff)
+        return 0.0;
+
+    if (y_min >= -boundary_roundoff && x_max <= 3.0 + boundary_roundoff &&
+        x_max + 2.0 * y_max <= 7.0 + boundary_roundoff &&
+        y_max <= 3.0 * x_min + boundary_roundoff)
+        return 1.0;
+
     std::vector<Point> polygon = {
-        {x - h1 / 2, y - h2 / 2}, {x + h1 / 2, y - h2 / 2},
-        {x + h1 / 2, y + h2 / 2}, {x - h1 / 2, y + h2 / 2}
+        {x_min, y_min}, {x_max, y_min}, {x_max, y_max}, {x_min, y_max}
     };
     polygon = clip(polygon, 0, -1, 0);  // y >= 0
     polygon = clip(polygon, 1, 0, 3);   // x <= 3
@@ -136,10 +155,11 @@ double norm(const Grid& a, double h1, double h2) {
 }
 
 int solve_cg(Grid& w, const Grid& diag, const Grid& b,
-             double h1, double h2, double delta) {
+             double h1, double h2, double delta, int iteration_limit) {
     int M = w.size() - 1;
     int N = w[0].size() - 1;
-    int max_iter = (M - 1) * (N - 1);
+    const long long unknowns = 1LL * (M - 1) * (N - 1);
+    const int max_iter = static_cast<int>(std::min<long long>(unknowns, iteration_limit));
 
     Grid r(M + 1, std::vector<double>(N + 1, 0.0));
     Grid z = r;
@@ -227,9 +247,31 @@ void save_solution(const Grid& w, double h1, double h2) {
     }
 }
 
-int main(int, char* argv[]) {
-    int M = std::atoi(argv[1]);
-    int N = std::atoi(argv[2]);
+bool parse_positive_int(const char* text, int& value) {
+    char* end = nullptr;
+    const long parsed = std::strtol(text, &end, 10);
+    if (end == text || *end != '\0' || parsed <= 0 ||
+        parsed > std::numeric_limits<int>::max())
+        return false;
+    value = static_cast<int>(parsed);
+    return true;
+}
+
+int main(int argc, char* argv[]) {
+    const bool no_save = argc >= 4 && std::string(argv[argc - 1]) == "--no-save";
+    const int positional = argc - (no_save ? 1 : 0);
+    int M, N;
+    int iteration_limit = std::numeric_limits<int>::max();
+    if (positional < 3 || positional > 4 ||
+        !parse_positive_int(argv[1], M) || !parse_positive_int(argv[2], N) ||
+        M < 2 || N < 2 ||
+        M == std::numeric_limits<int>::max() || N == std::numeric_limits<int>::max() ||
+        (positional == 4 && !parse_positive_int(argv[3], iteration_limit))) {
+        std::cerr << "Usage: " << argv[0] << " M N [max_iter] [--no-save]\n";
+        return 1;
+    }
+
+    const auto start = Clock::now();
 
     const double h1 = (B1 - A1) / M;
     const double h2 = (B2 - A2) / N;
@@ -237,21 +279,38 @@ int main(int, char* argv[]) {
     const double eps = h * h;
     const double delta = 1e-6;
 
-    Grid diag(M + 1, std::vector<double>(N + 1, 0.0));
-    Grid b = diag;
-    Grid w = diag;
+    int iterations, threads;
+    double build_seconds, solve_seconds;
+    {
+        Grid diag(M + 1, std::vector<double>(N + 1, 0.0));
+        Grid b = diag;
+        Grid w = diag;
 
-    build_system(diag, b, h1, h2, eps);
-    set_boundary(w, h1, h2);
+        const auto build_start = Clock::now();
+        build_system(diag, b, h1, h2, eps);
+        build_seconds = std::chrono::duration<double>(Clock::now() - build_start).count();
+        set_boundary(w, h1, h2);
 
-    auto start = std::chrono::steady_clock::now();
-    int iterations = solve_cg(w, diag, b, h1, h2, delta);
-    auto finish = std::chrono::steady_clock::now();
-    double seconds = std::chrono::duration<double>(finish - start).count();
+        const auto solve_start = Clock::now();
+        iterations = solve_cg(w, diag, b, h1, h2, delta, iteration_limit);
+        solve_seconds = std::chrono::duration<double>(Clock::now() - solve_start).count();
 
+        #pragma omp parallel
+        {
+            #pragma omp single
+            threads = omp_get_num_threads();
+        }
+        if (!no_save)
+            save_solution(w, h1, h2);
+    }
+    const double total = std::chrono::duration<double>(Clock::now() - start).count();
+
+    std::cout << std::fixed << std::setprecision(9);
     std::cout << "Iterations: " << iterations << '\n';
-    std::cout << "Time: " << seconds << " s\n";
-    save_solution(w, h1, h2);
+    std::cout << "Time: " << solve_seconds << " s\n";
+    std::cout << "Total time: " << total << " s\n";
+    std::cout << "Build system: " << build_seconds << " s\n";
+    std::cout << "Threads: " << threads << '\n';
 
     return 0;
 }
